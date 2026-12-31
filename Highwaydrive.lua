@@ -1,8 +1,17 @@
-_G.DriveWaitForRoad = 1800
-_G.DriveSeconds = 600
+_G.DriveWaitForRoad = math.huge -- waits for the car to be parked for as long as it takes
+_G.DriveSeconds = math.huge -- drives until Q is pressed; a number here stops it after that many seconds
 _G.DriveMaxSpeed = 460
 _G.DriveBoost = "engine"
--- Highway driver: drives the real car through the chassis mouse-drive mode. Stop: End key.
+
+-- kept so that every switch-on starts with the same settings
+local SETTINGS = { DriveWaitForRoad = _G.DriveWaitForRoad, DriveSeconds = _G.DriveSeconds,
+    DriveMaxSpeed = _G.DriveMaxSpeed, DriveBoost = _G.DriveBoost }
+
+local function startDrive(finished)
+for name, value in pairs(SETTINGS) do
+    _G[name] = value
+end
+-- Highway driver: drives the real car through the chassis mouse-drive mode. On and off: Q.
 -- Sit in the car on the highway facing along the traffic, with the Roblox window focused.
 local CFG = {
     maxSpeed = 350, -- studs/s; held all the time; about the fastest this car reached when driven by hand
@@ -11,7 +20,7 @@ local CFG = {
     switchCost = 0.05, -- small penalty so it does not move without a reason
     leftReach = 14.5, -- scoring reach from the driver seat (measured about 15 left, 17 right)
     rightReach = 16.5,
-    driveSeconds = 1800, -- total driving time, then park; End key stops earlier
+    driveSeconds = 1800, -- total driving time, then park; Q stops earlier
     restartDelay = 7, -- seconds parked after a failed drive
     maxFailures = 5, -- give up after this many short drives in a row
     parkBrake = 150, -- studs/s^2 when finishing
@@ -28,7 +37,6 @@ local CFG = {
     maxOffset = 38,
     activitySeconds = 10, -- harmless mouse nudge + F13 tap, so the game does not treat the player as idle; 0 = off
 }
-local VK_END = 0x23
 
 local dryRun = _G.DriveDryRun == true
 _G.DriveDryRun = nil
@@ -795,9 +803,6 @@ local function log(text)
 end
 
 local function stopRequested()
-    if iskeypressed(VK_END) then
-        _G.DriveRun = 0
-    end
     return _G.DriveRun ~= runId
 end
 
@@ -893,7 +898,7 @@ local MD = {
 -- the streak's speed factor is mph / 30.8, up to 10; from 210 mph the combo timer drains at half rate
 local MPH_PER_STUD = 0.49
 CFG.log = "drive_log.txt"
-local seconds = _G.DriveSeconds or 600
+local seconds = _G.DriveSeconds or math.huge
 _G.DriveSeconds = nil
 -- the car keeps its own engine and brakes unless a run asks for the boost (user, 2026-12-30: the new car is fast
 -- enough). The brake still has to move to the W key, or braking would freeze the steering
@@ -1105,7 +1110,7 @@ local function roundPath(raw)
     return path
 end
 
-task.spawn(function()    writefile(CFG.log, "")
+local function main()    writefile(CFG.log, "")
     local car = findCar()
     local geometry = car and measureCar(car)
     local interface = dashboard()
@@ -1157,6 +1162,9 @@ task.spawn(function()    writefile(CFG.log, "")
             log("DRIVE DONE the car was never parked on the highway")
             return
         end
+    end
+    if _G.DriveRun ~= runId then
+        return -- switched off while still waiting
     end
     local start = car.seat.Position
     local hits, middle, spread = {}, nil, nil
@@ -1368,7 +1376,7 @@ task.spawn(function()    writefile(CFG.log, "")
         end
         brakeDown()
         local untilTime, pressedAt = tick() + duration, tick()
-        while tick() < untilTime and isrbxactive() and not iskeypressed(VK_END) do
+        while tick() < untilTime and isrbxactive() and _G.DriveRun == runId do
             task.wait(0.05)
             -- reverse is now and then not taken: let go of the brake and press it again
             if gearValue() ~= -1 and tick() - pressedAt > 0.7 and car.weight.AssemblyLinearVelocity.Magnitude < 3 then
@@ -1396,8 +1404,8 @@ task.spawn(function()    writefile(CFG.log, "")
         local now = tick()
         local dt = math.clamp(now - lastTime, 0, 0.1)
         lastTime = now
-        if iskeypressed(VK_END) then
-            return "End key"
+        if _G.DriveRun ~= runId then
+            return "turned off"
         end
         if not isrbxactive() then
             return "Roblox window lost focus"
@@ -1469,6 +1477,9 @@ task.spawn(function()    writefile(CFG.log, "")
                     rows[#rows + 1] = trace[i]
                 end
                 crashRows[#crashRows + 1] = table.concat(rows, "\n")
+                if #crashRows > 20 then
+                    table.remove(crashRows, 1)
+                end
                 writefile("drive_crash.txt", table.concat(crashRows, "\n"))
             end
             bestCombo = math.max(bestCombo, tonumber(string.match(message, "(%d+)X$")) or 0)
@@ -1626,7 +1637,8 @@ task.spawn(function()    writefile(CFG.log, "")
         if followCap then -- something in the lane ahead: no faster than it
             limit = math.min(limit, followCap)
         end
-        -- brake only when steering cannot solve it        local turned = facing <= 0.7 and speed < 150
+        -- brake only when steering cannot solve it
+        local turned = facing <= 0.7 and speed < 150
         local why
         if plan.hit and plan.hit < MD.lastResort and speed > 130 then
             why = "traffic"
@@ -1741,7 +1753,15 @@ task.spawn(function()    writefile(CFG.log, "")
         end
     end
 
-    log(string.format("DRIVE start: %d s, position %d, car half width %.2f", seconds, math.floor(own.s), geometry.half))
+    -- Q is also the chassis' shift-down key: switching on with it can leave the car in neutral or reverse
+    for _ = 1, 3 do
+        if (tonumber(gearValue()) or 1) >= 1 then
+            break
+        end
+        tap(0x45) -- E: shift up
+    end
+    _G.DriveStats = { started = started, cash = cashStart } -- for the cash per hour on screen
+    log(string.format("DRIVE start: position %d, car half width %.2f", math.floor(own.s), geometry.half))
     while tick() - started < seconds and _G.DriveRun == runId do
         local ok, result = pcall(step)
         if not ok then
@@ -1755,6 +1775,10 @@ task.spawn(function()    writefile(CFG.log, "")
         crumb("wait")
         task.wait()
     end
+    if _G.DriveRun ~= runId and reason == "time up" then
+        reason = "turned off"
+    end
+    _G.DriveStats = nil
     local driven = tick() - started
     local here = sameCar()
     log("stopping: " .. reason)
@@ -1763,7 +1787,7 @@ task.spawn(function()    writefile(CFG.log, "")
     mouse1release()
     mousemoveabs(MD.centreX, MD.cursorY)
     brakeUp()
-    if here and isrbxactive() and reason ~= "End key" then
+    if here and isrbxactive() and reason ~= "turned off" then
         brakeDown()
         local brakeUntil = tick() + 6
         while tick() < brakeUntil and isrbxactive() and car.weight.AssemblyLinearVelocity.Magnitude > 8 do
@@ -1790,4 +1814,121 @@ task.spawn(function()    writefile(CFG.log, "")
     log(string.format("DRIVE DONE %s after %.0f s: passed %d, crashes %d, best combo %dX, top speed %.0f, closest gap %.1f, brakes %d, cash +%d, xp +%d, about %d cash an hour",
         reason, driven, passedCount, crashes, bestCombo, topSpeed, tightest, brakes, cash - cashStart, xp - xpStart,
         math.floor((cash - cashStart) / math.max(driven, 1) * 3600)))
+end
+
+task.spawn(function()
+    local ok, problem = pcall(main)
+    if not ok then
+        print("driver error: " .. tostring(problem))
+    end
+    _G.DriveStats = nil
+    finished()
+end)
+end
+
+---------------- on/off switch ----------------
+-- Q turns the driver on and off; the label in the top left corner shows which it is
+local SWITCH_KEY = 0x51 -- Q
+local LABEL = { x = 16, y = 90, size = 22 } -- screen pixels, below the game's top buttons
+
+_G.DriveToggle = (_G.DriveToggle or 0) + 1 -- loading the script again replaces the previous copy
+local copy = _G.DriveToggle
+_G.DriveRun = (_G.DriveRun or 0) + 1 -- and stops whatever that copy was driving
+if _G.DriveLabel then
+    pcall(function()
+        _G.DriveLabel:Remove()
+    end)
+end
+local label = Drawing.new("Text")
+label.Size, label.Outline = LABEL.size, true
+label.Position = Vector2.new(LABEL.x, LABEL.y)
+label.Visible = true
+_G.DriveLabel = label
+
+-- cash per hour of the run in progress; after switching off it keeps the last run's figure
+if _G.DriveCashLabel then
+    pcall(function()
+        _G.DriveCashLabel:Remove()
+    end)
+end
+_G.DriveStats = nil
+local cashLabel = Drawing.new("Text")
+cashLabel.Size, cashLabel.Outline = LABEL.size, true
+cashLabel.Position = Vector2.new(LABEL.x, LABEL.y + LABEL.size + 4)
+cashLabel.Color = Color3.fromRGB(255, 255, 255)
+cashLabel.Text = "Cash per hour: --"
+cashLabel.Visible = true
+_G.DriveCashLabel = cashLabel
+
+local function withCommas(number)
+    local text, found = string.format("%d", number), 1
+    while found > 0 do
+        text, found = string.gsub(text, "^(-?%d+)(%d%d%d)", "%1,%2")
+    end
+    return text
+end
+
+local function showCash()
+    local stats = _G.DriveStats
+    if not stats then
+        return
+    end
+    local driven = tick() - stats.started
+    if driven < 10 then -- the first seconds would give a wild figure
+        cashLabel.Text = "Cash per hour: calculating..."
+        return
+    end
+    local board = game:GetService("Players").LocalPlayer:FindFirstChild("leaderstats")
+    local cash = board and board:FindFirstChild("Cash")
+    if cash then
+        cashLabel.Text = "Cash per hour: " .. withCommas(math.floor((cash.Value - stats.cash) / driven * 3600))
+    end
+end
+
+local function show(on)
+    label.Text = on and "AI Driver Enabled" or "AI Driver Disabled"
+    label.Color = on and Color3.fromRGB(0, 220, 80) or Color3.fromRGB(235, 50, 50)
+end
+
+task.spawn(function()
+    local wanted, busy, stopping, held = false, false, false, false
+    -- a run that ends on its own (window lost focus, car gone and so on) starts again once the car is parked on the
+    -- highway, until Q is pressed. Five in a row that never got going switch it off
+    local failures, retryAt, drove = 0, 0, 0
+    show(false)
+    while _G.DriveToggle == copy do
+        local down = isrbxactive() and iskeypressed(SWITCH_KEY)
+        if down and not held then
+            wanted = not wanted
+            failures, retryAt = 0, 0
+            if wanted then
+                cashLabel.Text = "Cash per hour: --"
+            end
+            show(wanted)
+        end
+        held = down
+        if _G.DriveStats then
+            drove = tick() - _G.DriveStats.started
+        end
+        if wanted and not busy and tick() >= retryAt then
+            busy, stopping, drove = true, false, 0
+            startDrive(function()
+                busy = false
+                if not stopping then -- it ended by itself
+                    failures = drove > 30 and 0 or failures + 1
+                    retryAt = tick() + 3
+                    if failures >= 5 then
+                        wanted = false
+                        show(false)
+                    end
+                end
+                stopping = false
+            end)
+        elseif not wanted and busy and not stopping then
+            stopping = true
+            _G.DriveRun = (_G.DriveRun or 0) + 1
+        end
+        showCash()
+        task.wait(0.05)
+    end
 end)
