@@ -1117,7 +1117,7 @@ end
 ---------------- mouse drive: real car physics, throttle held, steering by cursor ----------------
 -- The chassis mouse mode (R): left button = throttle, right button = brake, cursor left/right = steering.
 local MD = {
-    centreX = 960, cursorY = 300, -- 1920x1080 view; the cursor stays high, away from buttons
+    centreX = 960, cursorY = 300, -- for a 1920x1080 view, fitted to the real one by MD.fitScreen; kept high, away from buttons
     deadPixels = 66, fullPixels = 568, -- measured with 29_mouse_calib.lua (MSteerWidth 67)
     lookSeconds = 0.42, minLook = 60,
     firstGain = 0.56, -- rad/s of turning per unit of steering (fit_delay.ps1); adapted slowly while driving
@@ -1461,7 +1461,66 @@ MD.easeHold = 0.02475
 MD.bendResort = 0.07211
 AI.wideMargin = 0.6
 
+-- the chassis steers by how far the cursor is from the middle of the view, as a share of the view's width
+function MD.fitScreen()
+    local ok, x, y = pcall(function()
+        local size = Workspace.CurrentCamera.ViewportSize
+        return size.X, size.Y
+    end)
+    if not ok or type(x) ~= "number" or type(y) ~= "number" or x < 400 or y < 300 then
+        return "not readable, 1920x1080 assumed"
+    end
+    MD.centreX, MD.cursorY = math.floor(x / 2), math.floor(300 * y / 1080)
+    MD.deadPixels, MD.fullPixels = MD.deadPixels * x / 1920, MD.fullPixels * x / 1920
+    return string.format("%.0fx%.0f", x, y)
+end
+
+-- tries the cursor on both sides; an equal amount of steering is expected. If it is not, the window does not start at
+-- the screen's corner or this car's mouse steering is wider or narrower, and the centre and width are corrected.
+-- Returns whether the cursor steers at all
+function MD.calibrate(values)
+    local function steeringAt(x, side)
+        local seen, before = 0, nil
+        for nudge = 1, 8 do
+            mousemoveabs(x + nudge % 2, MD.cursorY)
+            task.wait(0.05)
+            seen = values.MouseSteerOn.Value and values.SteerT.Value or 0
+            if before and seen * side > 0.05 and math.abs(seen - before) < 0.02 then
+                break
+            end
+            before = seen
+        end
+        return seen
+    end
+    local centre, dead, full = MD.centreX, MD.deadPixels, MD.fullPixels
+    local right, left, steers, even = 0, 0, false, false
+    for _ = 1, 5 do
+        local reach = MD.deadPixels + 0.4 * MD.fullPixels
+        right = steeringAt(math.floor(MD.centreX + reach), 1)
+        left = steeringAt(math.floor(MD.centreX - reach), -1)
+        steers = steers or math.abs(right) > 0.2 or math.abs(left) > 0.2
+        local off, amount = (right + left) / 2, (right - left) / 2
+        even = math.abs(off) < 0.04 and math.abs(amount - 0.4) < 0.06
+        if even or not steers then
+            break
+        end
+        MD.centreX = math.floor(MD.centreX - off * MD.fullPixels + 0.5)
+        if right > 0.05 and right < 0.95 and left < -0.05 and left > -0.95 then
+            local scale = math.clamp(reach / (amount * MD.fullPixels + MD.deadPixels), 0.5, 2)
+            MD.deadPixels, MD.fullPixels = MD.deadPixels * scale, MD.fullPixels * scale
+        end
+    end
+    if not even then -- no better than the view's size says
+        MD.centreX, MD.deadPixels, MD.fullPixels = centre, dead, full
+    end
+    mousemoveabs(MD.centreX, MD.cursorY)
+    MD.tested = string.format("centre %d, full steering at %.0f pixels, test right %.2f left %.2f%s", MD.centreX,
+        MD.deadPixels + MD.fullPixels, right, left, even and "" or " UNEVEN")
+    return steers
+end
+
 local function main()    writefile(CFG.log, "")
+    MD.screen = MD.fitScreen()
     local car = findCar()
     local geometry = car and measureCar(car)
     local interface = dashboard()
@@ -1635,26 +1694,14 @@ local function main()    writefile(CFG.log, "")
             task.wait(0.03)
         end
     end
-    local function cursorSteers()
-        for nudge = 1, 6 do
-            mousemoveabs(MD.centreX + 300 + nudge % 2, MD.cursorY)
-            task.wait(0.05)
-            if values.MouseSteerOn.Value and math.abs(values.SteerT.Value) > 0.2 then
-                break
-            end
-        end
-        local steers = values.MouseSteerOn.Value and math.abs(values.SteerT.Value) > 0.2
-        mousemoveabs(MD.centreX, MD.cursorY)
-        return steers
-    end
-    local ready = cursorSteers()
+    local ready = MD.calibrate(values)
     for _ = 1, 2 do
         if ready then
             break
         end
         tap(0x52)
         task.wait(0.5)
-        ready = cursorSteers()
+        ready = MD.calibrate(values)
     end
     if not ready then
         log("DRIVE DONE the cursor does not steer the car; is a menu covering the game?")
@@ -1662,6 +1709,7 @@ local function main()    writefile(CFG.log, "")
     end
 
     marks.mouse = tick() - askedAt
+    log("screen " .. MD.screen .. ", steering " .. MD.tested)
     local saved, boosted, brakeBound = boostCar(car)
     for _ = 1, 3 do -- reading the game memory now and then comes back empty
         if boosted > 0 or not useBoost then
@@ -2142,11 +2190,13 @@ local function main()    writefile(CFG.log, "")
             end
         end
         crumb("log")
+        MD.turns = (MD.turns or 0) + 1
         if now - lastLog > 10 then
-            lastLog = now
+            local rate = MD.turns / (now - lastLog)
+            lastLog, MD.turns = now, 0
             local cash, xp = readCash()
-            log(string.format("t=%.0f speed=%.0f (%.0f mph) passed=%d crashes=%d best combo=%dX cash +%d plan %.0f ms, brakes: traffic %d bend %d early %d",
-                now - started, speed, speed * MPH_PER_STUD, passedCount, crashes, bestCombo, cash - cashStart, planTime * 1000,
+            log(string.format("t=%.0f speed=%.0f (%.0f mph) passed=%d crashes=%d best combo=%dX cash +%d plan %.0f ms, steering %.0f times a second, brakes: traffic %d bend %d early %d",
+                now - started, speed, speed * MPH_PER_STUD, passedCount, crashes, bestCombo, cash - cashStart, planTime * 1000, rate,
                 braked.traffic, braked.bend, braked.ease))
         end
         crumb("save")
