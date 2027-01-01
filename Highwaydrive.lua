@@ -1323,19 +1323,33 @@ local function openJoint(collide)
     map = map and map:FindFirstChild("Map")
     local roads = map and map:FindFirstChild("Roads")
     local grass = roads and roads:FindFirstChild("Grass")
-    local found = 0
+    local found, solid, stuck = 0, 0, 0 -- pieces in sight, pieces that were solid, pieces that stayed solid
     for _, holder in ipairs({ roads, grass }) do
         for _, part in ipairs(holder:GetChildren()) do
             if part.Name == JOINT.name then
                 local ok, p = pcall(function() return part.Position end)
                 if ok and p and p.X > JOINT.xMin and p.X < JOINT.xMax and atJoint(p.Z, 0) and p.Y > JOINT.yMin and p.Y < JOINT.yMax then
                     found = found + 1
-                    part.CanCollide = collide == true
+                    pcall(function()
+                        solid = solid + (part.CanCollide and 1 or 0)
+                        part.CanCollide = collide == true
+                        stuck = stuck + (part.CanCollide and 1 or 0)
+                    end)
                 end
             end
         end
     end
-    return found
+    return found, solid, stuck
+end
+
+-- what was seen on the last stretch before a wall: logged once the car is past it, or has hit it
+function MD.wallReport(how)
+    local w = MD.wall
+    if w then
+        log(string.format("wall %s: %d checks, %d pieces, %d turned solid again and were opened, %d would not open",
+            how, w.checks, w.pieces, w.again, w.stuck))
+        MD.wall = nil
+    end
 end
 
 -- the last step reached, so that a freeze can be traced to the call that caused it
@@ -1830,6 +1844,7 @@ local function main()    writefile(CFG.log, "")
         local cf = car.weight.CFrame
         own = project(path, position.X, position.Y, position.Z, own.index - 3, 10)
         if not own or math.abs(own.offset) > CFG.maxOffset then
+            MD.wallReport("not passed")
             return "left the lanes"
         end
         if own.s < lastS - path.length / 2 then
@@ -1866,11 +1881,22 @@ local function main()    writefile(CFG.log, "")
         end
         crumb("straight")
         local zone = JOINT.straight
-        if now - lastOpen > JOINT.every and math.abs(position.X - zone.x) < zone.width
+        -- the game can put pieces back after they were opened: close to a wall they are looked at all the time
+        local near = math.abs(position.X - zone.x) < zone.width and atJoint(position.Z + cf.LookVector.Z * 225, 250)
+        if not near then
+            MD.wallReport("passed")
+        end
+        if now - lastOpen > (near and 0.1 or JOINT.every) and math.abs(position.X - zone.x) < zone.width
             and position.Z > zone.zMin and position.Z < zone.zMax then
             lastOpen = now
             crumb("walls")
-            local count = openJoint()
+            local count, solid, stuck = openJoint()
+            if near then
+                local w = MD.wall or { checks = 0, pieces = 0, again = 0, stuck = 0 }
+                w.checks, w.pieces = w.checks + 1, math.max(w.pieces, count)
+                w.again, w.stuck = w.again + (opened > 0 and solid or 0), math.max(w.stuck, stuck)
+                MD.wall = w
+            end
             if count > opened then
                 opened = count
                 log(string.format("wall pieces in sight and opened: %d (car at z %.0f)", count, position.Z))
