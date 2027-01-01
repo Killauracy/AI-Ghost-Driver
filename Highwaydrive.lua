@@ -7,7 +7,12 @@ _G.DriveBoost = "engine"
 local SETTINGS = { DriveWaitForRoad = _G.DriveWaitForRoad, DriveSeconds = _G.DriveSeconds,
     DriveMaxSpeed = _G.DriveMaxSpeed, DriveBoost = _G.DriveBoost }
 
-local function startDrive(finished)
+-- what takes seconds to find (lanes, chassis settings), looked up while the driver is off and kept for every switch-on
+local PREPARED = {}
+
+-- with onlyPrepare it does those lookups and nothing else
+local function startDrive(finished, onlyPrepare)
+local askedAt = tick()
 for name, value in pairs(SETTINGS) do
     _G[name] = value
 end
@@ -433,6 +438,12 @@ local AI = {
     pad = 1.5, padReach = 150, padMax = 3, -- extra length given to cars, more the further away they are
     bendMargin = 0, bendNow = 0, -- extra room in a bend (1 = a medium one), where the car strays twice as far
     marginGrow = 0, -- extra room per second of looking ahead: the further off, the less certain
+    pull = 0, -- 1 = expect the car to gain speed on the throttle as measured below, 0 = constant speed
+    farCost = 0, farSteps = 20, farChange = 8, -- lanes that get blocked after the moves end: cost, tenths of a second looked at, and taken by a lane change
+    easeMax = 0, easeTries = 2, easeWithin = 2.5, -- slow down early: by at most this much (studs/s), when a contact is this near
+    easeFirst = 0, -- 1 = slow down rather than swerve hard
+    brakeForce = 170, -- studs/s2, measured
+    cap = 460, lanes = false, searches = 0, -- filled in while driving
     third = 0, -- when every two-part move meets a car: how many of the longest ones to try a third part on
     crowd = 0, crowdReach = 500, -- new habit: prefer ending up where fewer cars are far ahead (0 = off)
     dt = 0.1, steps = 24, -- 2.4 s ahead
@@ -458,8 +469,90 @@ local AI = {
     hard = { kp = 3, ka = 5, vmax = 32, amax = 180, seen = 22 }, -- only when the calm moves all meet a car
 }
 
+-- studs/s2 on full throttle at each speed, measured on the 439 s run of 2026-12-31
+local PULL = { { 0, 60 }, { 100, 75 }, { 150, 60 }, { 225, 46 }, { 275, 37 }, { 325, 29 }, { 375, 22 }, { 425, 15 }, { 460, 11 }, { 480, 0 } }
+local function pullAt(v)
+    for i = 2, #PULL do
+        local a, b = PULL[i - 1], PULL[i]
+        if v <= b[1] then
+            return a[2] + (b[2] - a[2]) * (v - a[1]) / (b[1] - a[1])
+        end
+    end
+    return 0
+end
+
+-- studs covered by the end of each time step: first slowing by `drop`, then on the throttle
+local function rideOf(speed, drop, steps)
+    local dt, v, d, low = AI.dt, speed, 0, speed - drop
+    local out, slowing = { [0] = 0 }, drop > 0
+    for k = 1, steps do
+        local was = v
+        if slowing then
+            v = v - AI.brakeForce * dt
+            if v <= low then
+                v, slowing = low, false
+            end
+        elseif v < AI.cap then
+            v = math.min(v + pullAt(v) * AI.pull * dt, AI.cap)
+        end
+        d = d + (was + v) / 2 * dt
+        out[k] = d
+    end
+    return out
+end
+
+-- what waits in each lane after the moves end: for every lane, the share of that time it cannot be driven through,
+-- changing lanes on the way where there is room
+local FAR_LANES = { -12.5, 0, 12.5 }
+local function lanesAhead(obstacles, car, ride, first, last)
+    local dt, change = AI.dt, AI.farChange
+    local taken = { {}, {}, {} }
+    for _, o in ipairs(obstacles) do
+        local lane = o.offset < -6.25 and 1 or o.offset > 6.25 and 3 or 2
+        local front, rear = car.front + o.halfLength + 6, car.rear - o.halfLength - 6
+        for k = first, last do
+            local at = o.ds + o.speed * k * dt - ride[k]
+            if at < rear then
+                break
+            elseif at < front then
+                taken[lane][k] = true
+            end
+        end
+    end
+    local reach = { {}, {}, {} }
+    local half = math.floor(change / 2)
+    for k = last, first, -1 do
+        for lane = 1, 3 do
+            local far = k
+            if not taken[lane][k] then
+                far = k == last and last or reach[lane][k + 1]
+                for other = lane - 1, lane + 1, 2 do
+                    if far < last and taken[other] then
+                        local open = true
+                        for j = k, math.min(k + change, last) do
+                            if (j <= k + half and taken[lane][j]) or (j >= k + half - 1 and taken[other][j]) then
+                                open = false
+                                break
+                            end
+                        end
+                        if open then
+                            far = math.max(far, k + change >= last and last or reach[other][k + change])
+                        end
+                    end
+                end
+            end
+            reach[lane][k] = far
+        end
+    end
+    local out = {}
+    for lane = 1, 3 do
+        out[lane] = AI.farCost * (last - reach[lane][first]) / (last - first)
+    end
+    return out
+end
+
 -- which cars are alongside during each time step, given how fast each one is being closed on
-local function buildSteps(obstacles, car, speed, passed, body)
+local function buildSteps(obstacles, car, speed, passed, body, ride)
     local dt, steps = AI.dt, AI.steps
     local active, scores = {}, {}
     for k = 1, steps do
@@ -469,7 +562,23 @@ local function buildSteps(obstacles, car, speed, passed, body)
         local closing = speed - o.speed
         local front, rear = car.front + o.halfLength, car.rear - o.halfLength
         local from, to
-        if math.abs(closing) < 1 then
+        if ride then
+            local pad = AI.pad + math.min(math.abs(o.ds) / AI.padReach, AI.padMax)
+            local first, last
+            local was = o.ds
+            for k = 1, steps do
+                local is = o.ds + o.speed * k * dt - ride[k]
+                if math.min(was, is) < front + pad and math.max(was, is) > rear - pad then
+                    first, last = first or k, k
+                elseif first then
+                    break
+                end
+                was = is
+            end
+            if first then
+                from, to = (first - 0.9) * dt, (last - 0.9) * dt
+            end
+        elseif math.abs(closing) < 1 then
             if o.ds > rear - 1 and o.ds < front + 1 then
                 from, to = 0, steps * dt
             end
@@ -570,7 +679,7 @@ local function search(active, scores, car, body, sideways, accel, actual, pendin
 
     local crowds = {}
     local function crowded(x)
-        if AI.crowd <= 0 then
+        if AI.crowd <= 0 and not AI.lanes then
             return 0
         end
         if not crowds[x] then
@@ -580,7 +689,13 @@ local function search(active, scores, car, body, sideways, accel, actual, pendin
                     sum = sum + 1 - o.ds / AI.crowdReach
                 end
             end
-            crowds[x] = sum * AI.crowd
+            local later = 0
+            if AI.lanes then -- between two lanes: part of each
+                local at = math.clamp(x / 12.5, -1, 1)
+                local side = at < 0 and AI.lanes[1] or AI.lanes[3]
+                later = AI.lanes[2] + (side - AI.lanes[2]) * math.abs(at)
+            end
+            crowds[x] = sum * AI.crowd + later
         end
         return crowds[x]
     end
@@ -626,7 +741,8 @@ local function search(active, scores, car, body, sideways, accel, actual, pendin
                     if AI.third > 0 and later and later > 0.6 then
                         late[#late + 1] = { later = later, x1 = x1, x2 = x2, switch = switch, cost = cost + steady + effort, thin = thin,
                             y = y, v = v, m = m, a = a, p = p }
-                    end                end
+                    end
+                end
             end
         end
     end
@@ -661,13 +777,45 @@ end
 local function planMove(obstacles, car, body, sideways, accel, speed, passed, previous, actual, pending)
     actual, pending = actual or accel, pending or accel
     AI.cars = obstacles
-    local active, scores = buildSteps(obstacles, car, speed, passed, body)
+    local far = AI.farCost > 0 and AI.steps + AI.farSteps
+    local ride = (far or AI.pull > 0) and rideOf(speed, 0, far or AI.steps) or nil
+    local active, scores = buildSteps(obstacles, car, speed, passed, body, ride)
+    AI.lanes = far and lanesAhead(obstacles, car, ride, AI.steps, far) or false
+    AI.searches = 1
     local move = search(active, scores, car, body, sideways, accel, actual, pending, previous, AI.calm)
-    if move.hit then
-        local swerve = search(active, scores, car, body, sideways, accel, actual, pending, previous, AI.hard)
-        if swerve.cost < move.cost then
-            move = swerve
+    local function swerveHard()
+        if move.hit then
+            AI.searches = AI.searches + 1
+            local swerve = search(active, scores, car, body, sideways, accel, actual, pending, previous, AI.hard)
+            if swerve.cost < move.cost then
+                move = swerve
+            end
         end
+    end
+    -- a little slower now can open a gap that is shut at full speed: the smallest slowing that does is taken
+    local function slowEarly()
+        if move.hit and AI.easeMax > 0 and move.hit < AI.easeWithin then
+            for n = 1, AI.easeTries do
+                local drop = AI.easeMax * n / AI.easeTries
+                local slower = rideOf(speed, drop, far or AI.steps)
+                local active2, scores2 = buildSteps(obstacles, car, speed, passed, body, slower)
+                AI.lanes = far and lanesAhead(obstacles, car, slower, AI.steps, far) or false
+                AI.searches = AI.searches + 1
+                local eased = search(active2, scores2, car, body, sideways, accel, actual, pending, previous, AI.calm)
+                if not eased.hit then
+                    eased.easeTo = speed - drop
+                    move = eased
+                    return
+                end
+            end
+        end
+    end
+    if AI.easeFirst > 0 then
+        slowEarly()
+        swerveHard()
+    else
+        swerveHard()
+        slowEarly()
     end
     return move
 end
@@ -981,6 +1129,9 @@ local MD = {
     planEvery = 0.07, brakeAbove = 130, brakeHold = 0.1, bendPreview = 0.12, thinWithin = 1.2,
     liftWithin = 0, -- new habit: let go of the throttle this long before a contact no move avoids (0 = off)
     lastResort = 1.2, -- seconds
+    slide = 0, slideRate = 5.5, slideGain = 6, -- steer by the slide angle (0 = off, 1 = fully); how fast the car follows its nose, and how fast to turn it
+    bendResort = 0, -- added to it in a medium bend
+    easeHold = 0.03,
     grip = 240, -- sideways studs/s2 allowed in a bend
     -- bends are also limited by the turn rate they need. A correction that built up over time (trim) made the
     -- steering swing from side to side and has been taken out
@@ -1083,8 +1234,25 @@ local BRAKE_KEY = 0x57
 -- this car's own values (decompiled "A-Chassis Tune"), used when a cut-off run left the boost in place
 local STOCK = { BrakeForce = 5000, BrakeAccel = 0.2, Horsepower = 650, SteerSpeed = 0.09, ReturnSpeed = 0.1 }
 
-local function boostCar()
-    local saved, want = {}, {}
+-- where the chassis keeps them is remembered for this car, and only used again while every one of those places still
+-- holds exactly the value it held; otherwise they are searched for again
+local function findBoost(car)
+    local known, address = PREPARED.boost, car and car.model.Address
+    if known and known.car == address then
+        local same = true
+        for _, e in ipairs(known.tune) do
+            same = same and readValue("double", e.addr) == e.value
+        end
+        for _, e in ipairs(known.keys) do
+            same = same and readValue("uintptr", e.addr) == e.value
+        end
+        if same then
+            PREPARED.how = "remembered"
+            return known
+        end
+    end
+    PREPARED.boost, PREPARED.how = nil, "searched"
+    local want = {}
     for key in pairs(BOOST) do
         want[key] = "number"
     end
@@ -1099,18 +1267,33 @@ local function boostCar()
         found = {}
         task.wait(0.3)
     end
+    local fresh = { car = address, tune = {}, keys = {} }
     for _, e in ipairs(found) do
+        fresh.tune[#fresh.tune + 1] = { key = e.key, addr = e.addr, value = readValue("double", e.addr) }
+    end
+    for _, e in ipairs(findgc("MouseShiftDown", { MouseBrake = "userdata", MouseClutch = "userdata" })) do
+        fresh.keys[#fresh.keys + 1] = { key = e.key, addr = e.addr, value = readValue("uintptr", e.addr) }
+    end
+    if #fresh.tune > 0 and #fresh.keys > 0 then
+        PREPARED.boost = fresh
+    end
+    return fresh
+end
+
+local function boostCar(car)
+    local saved, found = {}, findBoost(car)
+    for _, e in ipairs(found.tune) do
         local brake = string.sub(e.key, 1, 5) == "Brake"
         local asked = useBoost == true or (useBoost == "brakes" and brake)
             or (useBoost == "engine" and (brake or e.key == "Horsepower"))
         local old = asked and BOOST[e.key] and memory_read("double", e.addr)
-        if old and old > 0 then
+        if old and old > 0 and old <= BOOST[e.key] then -- a car that is stronger already keeps its own value
             saved[#saved + 1] = { addr = e.addr, old = old == BOOST[e.key] and STOCK[e.key] or old, kind = "double", key = e.key, new = BOOST[e.key] }
             memory_write("double", e.addr, BOOST[e.key])
         end
     end
     local values, key, brakes = #saved, nil, {}
-    for _, e in ipairs(findgc("MouseShiftDown", { MouseBrake = "userdata", MouseClutch = "userdata" })) do
+    for _, e in ipairs(found.keys) do
         if e.key == "MouseClutch" then
             key = memory_read("uintptr", e.addr)
         else
@@ -1211,63 +1394,72 @@ local function roundPath(raw)
 end
 
 -- settings found by simulator training
-MD.damp = 0.48805
+MD.damp = 0.51201
 AI.lead = 0.25419
-AI.tight = 0.93435
-MD.lastResort = 0.97524
-AI.margin = 0.7733
-AI.comfort = 5.69058
-AI.hold = 585.2752
+AI.tight = 0.71458
+MD.lastResort = 1.02371
+AI.margin = 0.7337
+AI.comfort = 5.99293
+AI.hold = 492.87872
 AI.lag = 0.09874
 AI.follow = 0.65934
 AI.edge = 12.81932
 AI.reach = 12.1663
 AI.firstStep = 1.47206
 AI.secondStep = 3.35239
-AI.steps = 25
+AI.steps = 21
 AI.switches[1] = 3
 AI.switches[2] = 6
 AI.switches[3] = 9
-AI.switches[4] = 14
-AI.calm.kp = 2.04483
-AI.calm.ka = 5.15099
-AI.calm.vmax = 26.15709
-AI.calm.seen = 14.99852
+AI.switches[4] = 15
+AI.calm.kp = 2.62403
+AI.calm.ka = 5.18914
+AI.calm.vmax = 25.48449
+AI.calm.seen = 14.8797
 AI.hard.kp = 3.27335
-AI.hard.vmax = 31.49146
-AI.hard.seen = 20.88237
+AI.hard.vmax = 33.34413
+AI.hard.seen = 21.73244
 AI.hard.amax = 149.98959
-MD.thinSpeed = 415.06607
-MD.maxSpeed = 451.49709
-MD.recoverSpeed = 109.32322
+MD.thinSpeed = 408.25087
+MD.maxSpeed = 452.59209
+MD.recoverSpeed = 106.76355
 MD.maxSteer = 0.40371
-AI.thinCost = 123.34013
+AI.thinCost = 104.0581
 AI.touchCost = 422.73336
-AI.urgency = 1.52028
-AI.steady = 2.21472
-AI.steadyLater = 1.06692
+AI.urgency = 1.56474
+AI.steady = 2.13844
+AI.steadyLater = 0.97331
 AI.effortNow = 0.13142
-AI.effortTurn = 0.66785
-AI.effortEnd = 0.52689
-AI.pad = 1.46434
-AI.padReach = 191.44128
-AI.padMax = 3.93148
-AI.crowd = 23.59007
-AI.crowdReach = 452.91983
-MD.planEvery = 0.04852
+AI.effortTurn = 0.50427
+AI.effortEnd = 0.55319
+AI.pad = 1.12144
+AI.padReach = 197.07408
+AI.padMax = 3.31025
+AI.crowd = 19.64335
+AI.crowdReach = 460.65652
+MD.planEvery = 0.04768
 MD.brakeAbove = 126.86453
-MD.brakeHold = 0.09132
+MD.brakeHold = 0.0943
 MD.bendPreview = 0.17701
-MD.thinWithin = 1.24774
-MD.liftWithin = 0.95729
-MD.bendSpeed = 411.51966
-MD.sharpSpeed = 297.63974
+MD.thinWithin = 1.33621
+MD.liftWithin = 1.05294
+MD.bendSpeed = 425.57153
+MD.sharpSpeed = 288.38368
 MD.bendAt = 0.00041
 MD.sharpBend = 0.00069
 MD.gainSlope = 0.00136
-AI.bendMargin = 0.86867
-AI.marginGrow = 0.19323
+AI.bendMargin = 0.8764
+AI.marginGrow = 0.2232
 AI.third = 3
+AI.pull = 0.04438
+AI.farCost = 36.38682
+AI.farSteps = 21
+AI.farChange = 8
+AI.easeMax = 78.10844
+AI.easeWithin = 1.72997
+MD.easeHold = 0.02475
+MD.bendResort = 0.07211
+AI.wideMargin = 0.6
 
 local function main()    writefile(CFG.log, "")
     local car = findCar()
@@ -1278,7 +1470,7 @@ local function main()    writefile(CFG.log, "")
         return
     end
     local values = interface and interface.Values
-    local lanes = readLanes()
+    local lanes = PREPARED.lanes or readLanes()
     for _ = 1, 4 do
         if #lanes == 3 then
             break
@@ -1291,16 +1483,17 @@ local function main()    writefile(CFG.log, "")
         return
     end
     for _, lane in ipairs(lanes) do
-        lane.path = buildPath(lane.points)
-        task.wait()
+        lane.path = lane.path or buildPath(lane.points)
     end
+    PREPARED.lanes = lanes
+    local marks = { lanes = tick() - askedAt }
     if waitForRoad then
         print("WAITING for the car to be parked on the highway")
         local untilTime, since = tick() + waitForRoad, nil
         while tick() < untilTime and _G.DriveRun == runId do
             local current = findCar()
             local ready = false
-            if current and isrbxactive() and seated(current.seat) and current.weight.AssemblyLinearVelocity.Magnitude < 3 then
+            if current and isrbxactive() and seated(current.seat) and current.weight.AssemblyLinearVelocity.Magnitude < 8 then
                 local p = current.seat.Position
                 for _, lane in ipairs(lanes) do
                     local hit = project(lane.path, p.X, p.Y, p.Z, 1, lane.path.segments)
@@ -1308,14 +1501,14 @@ local function main()    writefile(CFG.log, "")
                 end
             end
             since = ready and (since or tick()) or nil
-            if since and tick() - since > 3 and dashboard() and measureCar(current) then
+            if since and tick() - since > 0.2 and dashboard() and measureCar(current) then
                 car = current
                 geometry = measureCar(car)
                 interface = dashboard()
                 values = interface.Values
                 break
             end
-            task.wait(0.5)
+            task.wait(0.1)
         end
         if not since or not geometry or not values then
             log("DRIVE DONE the car was never parked on the highway")
@@ -1325,6 +1518,7 @@ local function main()    writefile(CFG.log, "")
     if _G.DriveRun ~= runId then
         return -- switched off while still waiting
     end
+    marks.parked = tick() - askedAt
     local start = car.seat.Position
     local hits, middle, spread = {}, nil, nil
     for i, lane in ipairs(lanes) do
@@ -1345,12 +1539,14 @@ local function main()    writefile(CFG.log, "")
     end
     for i = 1, 3 do
         if math.abs(hits[i].offset - hits[i % 3 + 1].offset) < 5 then
+            PREPARED.lanes = nil
             log("DRIVE DONE two of the lanes read are the same one; arm it again")
             return
         end
     end
     local lap = closeLap(lanes[middle].path.points)
     if not lap then
+        PREPARED.lanes = nil
         log("DRIVE DONE the lane no longer runs past its start; the map has changed")
         return
     end
@@ -1431,14 +1627,21 @@ local function main()    writefile(CFG.log, "")
         if values.MouseSteerOn.Value then
             break
         end
-        task.wait(0.5)
-        tap(0x52) -- R: chassis mouse drive on
-        task.wait(0.5)
+        keypress(0x52) -- R: chassis mouse drive on
+        task.wait(0.08)
+        keyrelease(0x52)
+        local untilTime = tick() + 0.9
+        while not values.MouseSteerOn.Value and tick() < untilTime do
+            task.wait(0.03)
+        end
     end
     local function cursorSteers()
         for nudge = 1, 6 do
             mousemoveabs(MD.centreX + 300 + nudge % 2, MD.cursorY)
             task.wait(0.05)
+            if values.MouseSteerOn.Value and math.abs(values.SteerT.Value) > 0.2 then
+                break
+            end
         end
         local steers = values.MouseSteerOn.Value and math.abs(values.SteerT.Value) > 0.2
         mousemoveabs(MD.centreX, MD.cursorY)
@@ -1458,13 +1661,14 @@ local function main()    writefile(CFG.log, "")
         return
     end
 
-    local saved, boosted, brakeBound = boostCar()
+    marks.mouse = tick() - askedAt
+    local saved, boosted, brakeBound = boostCar(car)
     for _ = 1, 3 do -- reading the game memory now and then comes back empty
         if boosted > 0 or not useBoost then
             break
         end
         task.wait(1)
-        saved, boosted, brakeBound = boostCar()
+        saved, boosted, brakeBound = boostCar(car)
     end
     log(string.format("boost: %d chassis values changed, brake on W %s", boosted, tostring(brakeBound)))
     for _, item in ipairs(saved) do
@@ -1502,7 +1706,7 @@ local function main()    writefile(CFG.log, "")
     local plan
     local mapped = MD.maxSpeed -- the speed the bends marked on the map allow
     local allowed, speedSum, speedTime, fastTime, sight = MD.maxSpeed, 0, 0, 0, 0
-    local braked = { traffic = 0, bend = 0, turned = 0 } -- how often the brake was needed, and why
+    local braked = { ease = 0, traffic = 0, bend = 0, turned = 0 } -- how often the brake was needed, and why
     local lastSave = 0    local gain, steer = MD.firstGain, 0
     local passed, passedCount = {}, 0
     local lastRefresh, lastPlan, lastMouse, lastTrace, dither = 0, 0, 0, 0, 0
@@ -1558,6 +1762,7 @@ local function main()    writefile(CFG.log, "")
     end
 
     local heldLane, followCap, outSince
+    local gasSince, gasSpeed
 
     local function step()
         local now = tick()
@@ -1721,7 +1926,8 @@ local function main()    writefile(CFG.log, "")
                 local at = x + devAt(own.s + speed * 0.2) -- back to the rounded line the steering works in
                 plan = { aim = at, later = at, switch = 0, mode = mode, hit = stop and 0.5 or nil }
             else
-                if AI.bendMargin > 0 then
+                AI.cap = math.min(allowed or MD.maxSpeed, mapped or MD.maxSpeed)
+                if AI.bendMargin > 0 or MD.bendResort ~= 0 then
                     local worst = 0
                     for d = 0, 400, 80 do
                         local ax, az = heading(own.s + d - 40)
@@ -1774,7 +1980,13 @@ local function main()    writefile(CFG.log, "")
         -- the same sideways behaviour the pathfinder played through
         local push = steerPush(mode, aim, body, sideways, accel) -- rightward, studs/s2
         lastPush = push
-        local wanted = bend * speed - push / math.max(speed, 60) -- turn rate, left positive
+        local turning = push / math.max(speed, 60) -- rightward
+        if MD.slide > 0 and speed > 120 then
+            local slip = (velocity.X * lookNow.Z - velocity.Z * lookNow.X) / speed -- nose right of the way it travels
+            local need = math.clamp((turning - bend * speed) / MD.slideRate, -0.3, 0.3)
+            turning = turning + MD.slide * MD.slideGain * (need - slip)
+        end
+        local wanted = bend * speed - turning -- turn rate, left positive
 
         local speedGain = 1 - MD.gainSlope * (math.clamp(speed, 150, 461) - 350)
         if math.abs(steer) > 0.1 and speed > 80 then
@@ -1815,8 +2027,10 @@ local function main()    writefile(CFG.log, "")
         -- brake only when steering cannot solve it
         local turned = facing <= 0.7 and speed < 150
         local why
-        if plan.hit and plan.hit < MD.lastResort and speed > MD.brakeAbove then
+        if plan.hit and plan.hit < MD.lastResort + MD.bendResort * AI.bendNow and speed > MD.brakeAbove then
             why = "traffic"
+        elseif plan.easeTo and speed > plan.easeTo and speed > MD.brakeAbove then
+            why = "ease"
         elseif speed > limit + MD.bendExcess then
             why = recovering and "turned" or "bend"
         elseif speed > mapped + MD.mapExcess then
@@ -1825,7 +2039,7 @@ local function main()    writefile(CFG.log, "")
             why = "turned"
         end
         if why then
-            brakeHold = now + MD.brakeHold
+            brakeHold = now + (why == "ease" and MD.easeHold or MD.brakeHold)
         end
         local mustBrake = now < brakeHold
         if mustBrake and not braking then
@@ -1889,7 +2103,21 @@ local function main()    writefile(CFG.log, "")
         crumb("throttle")
         local thin = plan.thin and plan.thin < MD.thinWithin
         local throttle = not braking and not (plan.hit and plan.hit < MD.liftWithin) and speed < (turned and 35 or thin and math.min(limit, MD.thinSpeed) or limit) -- turning around is done at walking pace
-        if throttle and not pressed then
+        if pressed and throttle and speed < 200 then -- held for a second without gaining speed: the press got lost
+            if not gasSince then
+                gasSince, gasSpeed = now, speed
+            elseif now - gasSince > 1 then
+                if speed < gasSpeed + 3 then
+                    pressed = false
+                    mouse1release()
+                    log(string.format("throttle pressed again at %.0f s, speed %.0f", now - started, speed))
+                end
+                gasSince = nil
+            end
+        else
+            gasSince = nil
+        end
+        if throttle and not pressed and not gasSince then
             pressed = true
             mouse1press()
         elseif pressed and not throttle then
@@ -1917,9 +2145,9 @@ local function main()    writefile(CFG.log, "")
         if now - lastLog > 10 then
             lastLog = now
             local cash, xp = readCash()
-            log(string.format("t=%.0f speed=%.0f (%.0f mph) passed=%d crashes=%d best combo=%dX cash +%d plan %.0f ms, brakes: traffic %d bend %d",
+            log(string.format("t=%.0f speed=%.0f (%.0f mph) passed=%d crashes=%d best combo=%dX cash +%d plan %.0f ms, brakes: traffic %d bend %d early %d",
                 now - started, speed, speed * MPH_PER_STUD, passedCount, crashes, bestCombo, cash - cashStart, planTime * 1000,
-                braked.traffic, braked.bend))
+                braked.traffic, braked.bend, braked.ease))
         end
         crumb("save")
         if now - lastSave > 15 then -- so that a hang does not lose the record
@@ -1936,7 +2164,7 @@ local function main()    writefile(CFG.log, "")
         tap(0x45) -- E: shift up
     end
     _G.DriveStats = { started = started, cash = cashStart } -- for the cash per hour on screen
-    log(string.format("DRIVE start: position %d, car half width %.2f", math.floor(own.s), geometry.half))
+    log(string.format("DRIVE start: position %d, car half width %.2f, %.1f s after switching on (lanes %.1f, parked %.1f, mouse %.1f, engine %s)", math.floor(own.s), geometry.half, tick() - askedAt, marks.lanes, marks.parked, marks.mouse, PREPARED.how or "-"))
     while tick() - started < seconds and _G.DriveRun == runId do
         local ok, result = pcall(step)
         if not ok then
@@ -1989,6 +2217,29 @@ local function main()    writefile(CFG.log, "")
     log(string.format("DRIVE DONE %s after %.0f s: passed %d, crashes %d, best combo %dX, top speed %.0f, closest gap %.1f, brakes %d, cash +%d, xp +%d, about %d cash an hour",
         reason, driven, passedCount, crashes, bestCombo, topSpeed, tightest, brakes, cash - cashStart, xp - xpStart,
         math.floor((cash - cashStart) / math.max(driven, 1) * 3600)))
+end
+
+if onlyPrepare then
+    task.spawn(function()
+        pcall(function()
+            if not PREPARED.lanes then
+                local lanes = readLanes()
+                if #lanes == 3 then
+                    for _, lane in ipairs(lanes) do
+                        lane.path = buildPath(lane.points)
+                    end
+                    PREPARED.lanes = lanes
+                end
+            end
+            local car = findCar()
+            if car then
+                findBoost(car)
+                PREPARED.car = car.model.Address
+            end
+        end)
+        finished()
+    end)
+    return
 end
 
 task.spawn(function()
@@ -2065,8 +2316,18 @@ local function show(on)
     label.Color = on and Color3.fromRGB(0, 220, 80) or Color3.fromRGB(235, 50, 50)
 end
 
+local function ownCar()
+    local prefix = game:GetService("Players").LocalPlayer.Name .. "_"
+    for _, model in ipairs(game:GetService("Workspace"):GetChildren()) do
+        if model.ClassName == "Model" and string.sub(model.Name, 1, #prefix) == prefix and model:FindFirstChild("DriveSeat") then
+            return model.Address
+        end
+    end
+end
+
 task.spawn(function()
     local wanted, busy, stopping, held = false, false, false, false
+    local nextLook, seenCar, seenAt, tries = 0, nil, 0, 0
     -- a run that ends on its own (window lost focus, car gone and so on) starts again once the car is parked on the
     -- highway, until Q is pressed. Five in a row that never got going switch it off
     local failures, retryAt, drove = 0, 0, 0
@@ -2102,6 +2363,25 @@ task.spawn(function()
         elseif not wanted and busy and not stopping then
             stopping = true
             _G.DriveRun = (_G.DriveRun or 0) + 1
+        end
+        -- switched off: get ready for the car that is out, so that Q starts it at once
+        if not wanted and not busy and tick() >= nextLook then
+            nextLook = tick() + 1
+            local _, address = pcall(ownCar)
+            address = type(address) == "number" and address or nil
+            if address ~= seenCar then
+                seenCar, seenAt, tries = address, tick(), 0
+            elseif address and tick() - seenAt > 2 and tries < 3 and (PREPARED.car ~= address or not PREPARED.lanes) then
+                tries = tries + 1
+                busy, stopping = true, true
+                label.Text = "AI Driver Getting ready..."
+                label.Color = Color3.fromRGB(240, 190, 40)
+                task.wait(0.1) -- lets the label show before the search
+                startDrive(function()
+                    busy, stopping = false, false
+                    show(wanted)
+                end, true)
+            end
         end
         showCash()
         task.wait(0.05)
