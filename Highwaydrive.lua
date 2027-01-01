@@ -152,6 +152,54 @@ local function readLanes()
         if nearest > 20 and farthest < 50 then
             print("LANE middle taken from between the outer two: length", math.floor(sum))
             lanes[#lanes + 1] = { points = points, length = sum }
+        elseif nearest > 6 and farthest < 30 then
+            -- now and then the game holds one lane twice and an outer one not at all. The two found are then the
+            -- middle and one outer: mirror one across the other, and the copy that has traffic on it is the missing lane
+            local folder = game:GetService("Workspace"):FindFirstChild("TrafficFolder")
+            local cars = {}
+            for _, model in ipairs(folder and folder:GetChildren() or {}) do
+                local box = model:FindFirstChild("CoreHitbox")
+                if box then
+                    cars[#cars + 1] = box.Position
+                end
+            end
+            local function onLine(line, p)
+                for i = 1, #line - 1 do
+                    local u, v = line[i], line[i + 1]
+                    local dx, dz = v.x - u.x, v.z - u.z
+                    local t = math.clamp(((p.X - u.x) * dx + (p.Z - u.z) * dz) / math.max(dx * dx + dz * dz, 0.001), 0, 1)
+                    if (p.X - u.x - dx * t) ^ 2 + (p.Z - u.z - dz * t) ^ 2 < 16 then
+                        return true
+                    end
+                end
+                return false
+            end
+            local best, missing = 1, nil -- one car could be chance
+            for _, pair in ipairs({ { a, b }, { b, a } }) do
+                local line, length = {}, 0
+                for i, p in ipairs(pair[1]) do
+                    local q = pair[2][i]
+                    line[i] = { x = 2 * p.x - q.x, y = p.y, z = 2 * p.z - q.z }
+                    if i > 1 then
+                        length = length + distance3(line[i - 1], line[i])
+                    end
+                end
+                local on = 0
+                for _, p in ipairs(cars) do
+                    if onLine(line, p) then
+                        on = on + 1
+                    end
+                end
+                if on > best then
+                    best, missing = on, { points = line, length = length }
+                end
+            end
+            if missing then
+                print("LANE third one rebuilt from the other two; traffic cars on it:", best)
+                lanes[#lanes + 1] = missing
+            else
+                print("LANE two found and no traffic near to tell which is the middle")
+            end
         else
             print("LANE two found, but they are not the outer pair", math.floor(nearest), math.floor(farthest))
         end
@@ -377,6 +425,16 @@ end
 -- sideways behaviour the controller produces, against every car in sight. Braking is not part of a move: it
 -- is left for the case where each move, even a hard swerve, still ends in a car.
 local AI = {
+    thinCost = 120, -- against a move through a thin gap
+    touchCost = 400, -- against staying pressed to a car alongside
+    urgency = 1.6, -- how much more a close pass soon counts than one later
+    steady = 1.8, steadyLater = 1, -- against changing its mind
+    effortNow = 0.1, effortTurn = 0.6, effortEnd = 0.4, -- against moving about
+    pad = 1.5, padReach = 150, padMax = 3, -- extra length given to cars, more the further away they are
+    bendMargin = 0, bendNow = 0, -- extra room in a bend (1 = a medium one), where the car strays twice as far
+    marginGrow = 0, -- extra room per second of looking ahead: the further off, the less certain
+    third = 0, -- when every two-part move meets a car: how many of the longest ones to try a third part on
+    crowd = 0, crowdReach = 500, -- new habit: prefer ending up where fewer cars are far ahead (0 = off)
     dt = 0.1, steps = 24, -- 2.4 s ahead
     -- the car, fitted from the trace of the 216 s run of 2026-12-30 (fit_delay.ps1, sim_predict.ps1): a command
     -- does nothing for one time step, then the car takes it up at this rate (fit_predict.ps1: the pathfinder's model replayed
@@ -417,7 +475,7 @@ local function buildSteps(obstacles, car, speed, passed, body)
             end
         else
             -- a little longer than the boxes, more so further ahead where positions are less certain
-            local pad = 1.5 + math.min(math.abs(o.ds) / 150, 3)
+            local pad = AI.pad + math.min(math.abs(o.ds) / AI.padReach, AI.padMax)
             local a, b = (o.ds - front - pad) / closing, (o.ds - rear + pad) / closing
             from, to = math.min(a, b), math.max(a, b)
         end
@@ -425,12 +483,12 @@ local function buildSteps(obstacles, car, speed, passed, body)
             -- a car already alongside is measured by the boxes alone: with the margin, a close pass looked like a
             -- crash that had already happened, and the car fled from it into the next lane
             local alongside = o.ds > rear and o.ds < front
-            local need = car.half + o.halfWidth + (alongside and -0.1 or car.half > 4 and AI.wideMargin or AI.margin)
+            local need = car.half + o.halfWidth + (alongside and -0.1 or car.half > 4 and AI.wideMargin or AI.margin) + (alongside and 0 or AI.bendMargin * AI.bendNow)
             for k = math.max(math.floor(from / dt) + 1, 1), math.min(math.floor(to / dt) + 1, steps) do
                 local row = active[k]
                 -- touching it already: every move would count as the same instant hit (and the brake would hold
                 -- the car beside it), so it only costs, the more the deeper and longer, and getting away wins
-                row[#row + 1] = { offset = o.offset, need = need, touching = alongside and math.abs(body - o.offset) < need }
+                row[#row + 1] = { offset = o.offset, need = need + (alongside and 0 or AI.marginGrow * math.min(k * dt, 1.5)), touching = alongside and math.abs(body - o.offset) < need }
             end
         end
         if o.halfWidth < 2.5 and not passed[o.address] and closing > 30 and o.ds > 0 then
@@ -487,16 +545,16 @@ local function search(active, scores, car, body, sideways, accel, actual, pendin
                 local o = row[i]
                 local gap = math.abs(y - o.offset) - o.need
                 if o.touching then
-                    cost = cost + math.max(0.5 - gap, 0) * 400
+                    cost = cost + math.max(0.5 - gap, 0) * AI.touchCost
                 elseif gap < 0 then
                     return y, v, m, a, p, cost, (k - 1) * dt, -gap, thin
                 end
                 if not o.touching and gap < AI.tight then
-                    cost = cost + 120
+                    cost = cost + AI.thinCost
                     thin = thin or (k - 1) * dt
                 end
                 if not o.touching and gap < comfort then
-                    cost = cost + (comfort - gap) ^ 2 * (1.6 - k / steps)
+                    cost = cost + (comfort - gap) ^ 2 * (AI.urgency - k / steps)
                 end
             end
             local marks = scores[k]
@@ -510,8 +568,23 @@ local function search(active, scores, car, body, sideways, accel, actual, pendin
         return y, v, m, a, p, cost, nil, 0, thin
     end
 
-    local best, kept
-    -- which way it was already going, if it is really on the move
+    local crowds = {}
+    local function crowded(x)
+        if AI.crowd <= 0 then
+            return 0
+        end
+        if not crowds[x] then
+            local sum = 0
+            for _, o in ipairs(AI.cars) do
+                if o.ds > 0 and o.ds < AI.crowdReach and math.abs(o.offset - x) < 6 then
+                    sum = sum + 1 - o.ds / AI.crowdReach
+                end
+            end
+            crowds[x] = sum * AI.crowd
+        end
+        return crowds[x]
+    end
+    local best, kept    -- which way it was already going, if it is really on the move
     local going = previous and math.abs(sideways) > 5 and (previous.aim - body) * sideways > 0 and previous.aim - body
     local function offer(cost, hit, depth, thin, x1, x2, switch)
         if hit then
@@ -530,7 +603,7 @@ local function search(active, scores, car, body, sideways, accel, actual, pendin
             end
         end
     end
-    local firsts = {}
+    local firsts, late = {}, {}
     for x = -AI.reach, AI.reach, AI.firstStep do
         firsts[#firsts + 1] = x
     end
@@ -547,9 +620,32 @@ local function search(active, scores, car, body, sideways, accel, actual, pendin
                     local _, _, _, _, _, more, later, deep, narrow = play(y, v, m, a, p, switch + 1, steps, x2)
                     -- Stick with where it was heading (x2), not with what it was doing this instant (x1): holding
                     -- on to x1 and leaving the move to "later" meant the move kept being put off until too late
-                    local steady = previous and (1.8 * math.abs(x1 - previous.aim) + math.abs(x2 - previous.later)) or 0
-                    local effort = 0.1 * math.abs(x1 - body) + 0.6 * math.abs(x2 - x1) + 0.4 * math.abs(x2)
-                    offer(cost + more + (later and 0 or steady + effort), later, deep, thin or narrow, x1, x2, switch)
+                    local steady = previous and (AI.steady * math.abs(x1 - previous.aim) + AI.steadyLater * math.abs(x2 - previous.later)) or 0
+                    local effort = AI.effortNow * math.abs(x1 - body) + AI.effortTurn * math.abs(x2 - x1) + AI.effortEnd * math.abs(x2)
+                    offer(cost + more + (later and 0 or steady + effort + crowded(x2)), later, deep, thin or narrow, x1, x2, switch)
+                    if AI.third > 0 and later and later > 0.6 then
+                        late[#late + 1] = { later = later, x1 = x1, x2 = x2, switch = switch, cost = cost + steady + effort, thin = thin,
+                            y = y, v = v, m = m, a = a, p = p }
+                    end                end
+            end
+        end
+    end
+    if AI.third > 0 and best and best.hit then
+        -- no way through in two parts: carry the moves that get furthest on with a third one
+        table.sort(late, function(one, two)
+            return one.later > two.later
+        end)
+        for n = 1, math.min(AI.third, #late) do
+            local l = late[n]
+            for branch = l.switch + 3, math.floor(l.later / dt) - 2, 3 do
+                local y, v, m, a, p, cost, hit, _, thin = play(l.y, l.v, l.m, l.a, l.p, l.switch + 1, branch, l.x2)
+                if not hit then
+                    for x3 = -AI.reach, AI.reach, AI.secondStep do
+                        local _, _, _, _, _, more, last, _, narrow = play(y, v, m, a, p, branch + 1, steps, x3)
+                        if not last then
+                            offer(l.cost + cost + more + 20, nil, 0, l.thin or thin or narrow, l.x1, l.x2, l.switch)
+                        end
+                    end
                 end
             end
         end
@@ -564,6 +660,7 @@ end
 -- (nil when the move is clear)
 local function planMove(obstacles, car, body, sideways, accel, speed, passed, previous, actual, pending)
     actual, pending = actual or accel, pending or accel
+    AI.cars = obstacles
     local active, scores = buildSteps(obstacles, car, speed, passed, body)
     local move = search(active, scores, car, body, sideways, accel, actual, pending, previous, AI.calm)
     if move.hit then
@@ -880,6 +977,9 @@ local MD = {
     maxSteer = 0.45, bendSteer = 0.95, brakeSteer = 0.45, -- most lock while braking above 200 studs/s
     maxSpeed = 445, -- studs/s, 218 mph. The boosted engine reaches about 490
     -- braking is the last resort: for traffic only when no steering move avoids a contact this soon
+    gainSlope = 0, -- the faster the car, the less it turns for the same steering: share lost per stud/s above 350
+    planEvery = 0.07, brakeAbove = 130, brakeHold = 0.1, bendPreview = 0.12, thinWithin = 1.2,
+    liftWithin = 0, -- new habit: let go of the throttle this long before a contact no move avoids (0 = off)
     lastResort = 1.2, -- seconds
     grip = 240, -- sideways studs/s2 allowed in a bend
     -- bends are also limited by the turn rate they need. A correction that built up over time (trim) made the
@@ -1109,6 +1209,65 @@ local function roundPath(raw)
     end
     return path
 end
+
+-- settings found by simulator training
+MD.damp = 0.48805
+AI.lead = 0.25419
+AI.tight = 0.93435
+MD.lastResort = 0.97524
+AI.margin = 0.7733
+AI.comfort = 5.69058
+AI.hold = 585.2752
+AI.lag = 0.09874
+AI.follow = 0.65934
+AI.edge = 12.81932
+AI.reach = 12.1663
+AI.firstStep = 1.47206
+AI.secondStep = 3.35239
+AI.steps = 25
+AI.switches[1] = 3
+AI.switches[2] = 6
+AI.switches[3] = 9
+AI.switches[4] = 14
+AI.calm.kp = 2.04483
+AI.calm.ka = 5.15099
+AI.calm.vmax = 26.15709
+AI.calm.seen = 14.99852
+AI.hard.kp = 3.27335
+AI.hard.vmax = 31.49146
+AI.hard.seen = 20.88237
+AI.hard.amax = 149.98959
+MD.thinSpeed = 415.06607
+MD.maxSpeed = 451.49709
+MD.recoverSpeed = 109.32322
+MD.maxSteer = 0.40371
+AI.thinCost = 123.34013
+AI.touchCost = 422.73336
+AI.urgency = 1.52028
+AI.steady = 2.21472
+AI.steadyLater = 1.06692
+AI.effortNow = 0.13142
+AI.effortTurn = 0.66785
+AI.effortEnd = 0.52689
+AI.pad = 1.46434
+AI.padReach = 191.44128
+AI.padMax = 3.93148
+AI.crowd = 23.59007
+AI.crowdReach = 452.91983
+MD.planEvery = 0.04852
+MD.brakeAbove = 126.86453
+MD.brakeHold = 0.09132
+MD.bendPreview = 0.17701
+MD.thinWithin = 1.24774
+MD.liftWithin = 0.95729
+MD.bendSpeed = 411.51966
+MD.sharpSpeed = 297.63974
+MD.bendAt = 0.00041
+MD.sharpBend = 0.00069
+MD.gainSlope = 0.00136
+AI.bendMargin = 0.86867
+AI.marginGrow = 0.19323
+AI.third = 3
 
 local function main()    writefile(CFG.log, "")
     local car = findCar()
@@ -1398,7 +1557,7 @@ local function main()    writefile(CFG.log, "")
             and dashboard() ~= nil
     end
 
-    local heldLane, followCap
+    local heldLane, followCap, outSince
 
     local function step()
         local now = tick()
@@ -1425,7 +1584,13 @@ local function main()    writefile(CFG.log, "")
             log(string.format("LAP %d done at %.0f s: passed %d, crashes %d", laps, now - started, passedCount, crashes))
         end
         lastS = own.s
-        if not seated(car.seat) then
+        -- at speed the driver and seat positions can be read a frame apart, so one far reading is not proof
+        if seated(car.seat) then
+            outSince = nil
+        elseif not outSince then
+            outSince = now
+            log(string.format("seat read as empty at %.0f s, speed %.0f", now - started, car.weight.AssemblyLinearVelocity.Magnitude))
+        elseif now - outSince > 0.5 then
             return "you are no longer in the car"
         end
         crumb("dashboard")
@@ -1542,10 +1707,10 @@ local function main()    writefile(CFG.log, "")
         accel = accel + (lastPush - accel) * (1 - math.exp(-dt / AI.lag)) -- rightward, studs/s2
         crumb("plan")
         -- how hard the road itself turns here, and so what part of the car's turning moves it across the road
-        local px, pz = heading(own.s + speed * 0.12 - 40)
-        local qx, qz = heading(own.s + speed * 0.12 + 40)
+        local px, pz = heading(own.s + speed * MD.bendPreview - 40)
+        local qx, qz = heading(own.s + speed * MD.bendPreview + 40)
         local bend = math.atan2(pz * qx - px * qz, px * qx + pz * qz) / 80 -- left positive
-        if not plan or now - lastPlan > 0.07 then
+        if not plan or now - lastPlan > MD.planEvery then
             lastPlan = now
             local t0 = tick()
             -- not the measured turn rate: it is jittery, and fed with it the pathfinder changed its mind all the time
@@ -1556,6 +1721,15 @@ local function main()    writefile(CFG.log, "")
                 local at = x + devAt(own.s + speed * 0.2) -- back to the rounded line the steering works in
                 plan = { aim = at, later = at, switch = 0, mode = mode, hit = stop and 0.5 or nil }
             else
+                if AI.bendMargin > 0 then
+                    local worst = 0
+                    for d = 0, 400, 80 do
+                        local ax, az = heading(own.s + d - 40)
+                        local bx, bz = heading(own.s + d + 40)
+                        worst = math.max(worst, math.abs(math.atan2(az * bx - ax * bz, ax * bx + az * bz)) / 80)
+                    end
+                    AI.bendNow = math.min(worst / 0.0005, 2)
+                end
                 plan = planMove(obstacles, geometry, body, sideways, accel, math.max(speed, 120), passed, plan)
             end
             planTime = math.max(planTime, tick() - t0)
@@ -1602,16 +1776,17 @@ local function main()    writefile(CFG.log, "")
         lastPush = push
         local wanted = bend * speed - push / math.max(speed, 60) -- turn rate, left positive
 
+        local speedGain = 1 - MD.gainSlope * (math.clamp(speed, 150, 461) - 350)
         if math.abs(steer) > 0.1 and speed > 80 then
-            local seen = -turnRate / steer
+            local seen = -turnRate / (steer * speedGain)
             if seen > 0.2 and seen < 2 then
                 gain = math.clamp(gain + (seen - gain) * 0.001, 0.35, 0.9)
             end
         end
         -- sharp bends need more lock than straight road, where a low cap keeps the car calm
         local steerLimit = speed < 130 and 0.6
-            or math.clamp((math.abs(bend) * speed + math.abs(push) / speed) / gain + 0.2, MD.maxSteer, MD.bendSteer)
-        steer = math.clamp(-(wanted + MD.damp * (wanted - turnRate)) / gain, -steerLimit, steerLimit)
+            or math.clamp((math.abs(bend) * speed + math.abs(push) / speed) / (gain * speedGain) + 0.2, MD.maxSteer, MD.bendSteer)
+        steer = math.clamp(-(wanted + MD.damp * (wanted - turnRate)) / (gain * speedGain), -steerLimit, steerLimit)
         if facing <= 0.7 and speed < 150 then -- spun by a crash: turn back to the road with full lock
             local off = math.atan2(lookNow.Z * roadX - lookNow.X * roadZ, facing) -- left positive
             steer = math.clamp(-1.5 * off, -1, 1)
@@ -1640,7 +1815,7 @@ local function main()    writefile(CFG.log, "")
         -- brake only when steering cannot solve it
         local turned = facing <= 0.7 and speed < 150
         local why
-        if plan.hit and plan.hit < MD.lastResort and speed > 130 then
+        if plan.hit and plan.hit < MD.lastResort and speed > MD.brakeAbove then
             why = "traffic"
         elseif speed > limit + MD.bendExcess then
             why = recovering and "turned" or "bend"
@@ -1650,7 +1825,7 @@ local function main()    writefile(CFG.log, "")
             why = "turned"
         end
         if why then
-            brakeHold = now + 0.1
+            brakeHold = now + MD.brakeHold
         end
         local mustBrake = now < brakeHold
         if mustBrake and not braking then
@@ -1712,8 +1887,8 @@ local function main()    writefile(CFG.log, "")
             stuckSince = nil
         end
         crumb("throttle")
-        local thin = plan.thin and plan.thin < 1.2
-        local throttle = not braking and speed < (turned and 35 or thin and math.min(limit, MD.thinSpeed) or limit) -- turning around is done at walking pace
+        local thin = plan.thin and plan.thin < MD.thinWithin
+        local throttle = not braking and not (plan.hit and plan.hit < MD.liftWithin) and speed < (turned and 35 or thin and math.min(limit, MD.thinSpeed) or limit) -- turning around is done at walking pace
         if throttle and not pressed then
             pressed = true
             mouse1press()
